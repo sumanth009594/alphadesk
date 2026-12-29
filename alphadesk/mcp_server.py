@@ -94,7 +94,11 @@ class Server:
 
     def t_graveyard(self, args):
         from .workspace import graveyard
-        return graveyard(self.desk(), self.campaign(args))
+        rows = graveyard(self.desk(), self.campaign(args))
+        # The summary of a failed post-cutoff test contains the actual IC.
+        # Apply the same redaction here as in submit; internal reports retain it.
+        return [{**r, "why": "post-cutoff window: fail"} if r.get("died_at") == 11 else r
+                for r in rows]
 
     def t_status(self, args):
         d = self.desk()

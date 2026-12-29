@@ -25,11 +25,28 @@ class Thresholdout:
         self.used = 0
         self._t_hat = threshold + self.rng.laplace(scale=2 * sigma)
 
+    def restore(self, entries: list) -> None:
+        """Reconstruct the remaining query budget and random stream from the
+        evaluator's logged decisions, including across campaign IDs/restarts.
+        Legacy logs contain the two fields needed to replay draws. A desk
+        must have a single evaluator writer, as with the trial log itself.
+        """
+        for e in entries:
+            answer = e.get("answer")
+            if self.budget <= 0 or e.get("exhausted") or answer is None or not np.isfinite(answer):
+                continue
+            self.rng.laplace(scale=4 * self.sigma)
+            if e.get("overfit_flag"):
+                self.budget -= 1
+                self.used += 1
+                self._t_hat = self.threshold + self.rng.laplace(scale=2 * self.sigma)
+                self.rng.laplace(scale=self.sigma)
+
     def query(self, dev_value: float, valid_value: float) -> dict:
-        if not (np.isfinite(dev_value) and np.isfinite(valid_value)):
-            return {"value": float("nan"), "overfit_flag": False, "budget_left": self.budget}
         if self.budget <= 0:
-            return {"value": float(dev_value), "overfit_flag": False, "budget_left": 0, "exhausted": True}
+            return {"value": None, "overfit_flag": False, "budget_left": 0, "exhausted": True}
+        if not (np.isfinite(dev_value) and np.isfinite(valid_value)):
+            return {"value": None, "overfit_flag": False, "budget_left": self.budget}
         gap = abs(dev_value - valid_value)
         if gap > self._t_hat + self.rng.laplace(scale=4 * self.sigma):
             self.budget -= 1
