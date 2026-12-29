@@ -13,6 +13,18 @@ The evaluator is plain Python. It owns the data windows, writes every attempt to
 | Post-cutoff | the evaluator; agents see pass, weak or fail only | check 11 |
 | Holdout | nobody until `alphadesk freeze`, then the user, once | check 12 |
 
+Portfolio returns are computed within half-open windows: [start, end).
+Each window starts flat, and neither the first return of the next window nor
+later returns are included. With no tradable cross-section at a rebalance,
+existing positions are closed instead of carried silently. Forward-return IC
+observations crossing an end boundary are omitted, including when the
+holding period is longer than the available window.
+
+For campaigns created before this correction, rerun the historical candidates
+on a fresh desk: old stored verdicts and return files can be contaminated and
+are not retroactively rewritten. Do not count the already-opened holdout as
+fresh data.
+
 The model cutoff comes from the desk config (`model_cutoff`). A language model has seen the market up to that date, so only data after it can tell a learned pattern from a remembered one.
 
 ## The checks
@@ -54,7 +66,7 @@ Sources: McLean & Pontiff (2016), "Does Academic Research Destroy Stock Return P
 
 ### 8. Subperiods and validation
 The development window is cut in four. Rule: the same sign in all four, and t ≥ 2 with the best quarter removed. Then the validation window is asked through Thresholdout; its answer must keep at least half of the development IC (*proposal*).
-Thresholdout: Dwork, Feldman, Hardt, Pitassi, Reingold, Roth (2015), "The reusable holdout: Preserving validity in adaptive data analysis", *Science* 349(6248):636-638. When validation agrees with development, the agent gets the development value back and learns nothing new; only a disagreement beyond a noisy threshold returns a noisy validation value. Every query is logged.
+Thresholdout: Dwork, Feldman, Hardt, Pitassi, Reingold, Roth (2015), "The reusable holdout: Preserving validity in adaptive data analysis", *Science* 349(6248):636-638. When validation agrees with development, the agent gets the development value back and learns nothing new; only a disagreement beyond a noisy threshold returns a noisy validation value. Every query is logged. The budget is reconstructed from the log on restart, across campaign IDs within the same desk; an exhausted budget or unavailable finite validation result stops the candidate at check 8 rather than substituting the development score. Use one evaluator writer per desk.
 
 ### 9. Deflated Sharpe
 The net Sharpe of the candidate is compared with the expected best Sharpe of N_eff strategies with no edge, where N_eff is the effective number of independent tries in the campaign (participation ratio of the eigenvalues of the trials' return correlations). Rule: DSR ≥ 0.95. The minimum backtest length is reported.

@@ -28,25 +28,36 @@ def decile_weights(signal_row: np.ndarray, q: int = 10, weights_by: np.ndarray |
 
 
 def long_short(signal: np.ndarray, ret: np.ndarray, hold: int = 1, cost_bps: float = 0.0,
-               q: int = 10, weights_by: np.ndarray | None = None, start: int = 0) -> dict:
+               q: int = 10, weights_by: np.ndarray | None = None, start: int = 0,
+               end: int | None = None) -> dict:
     """Daily long-short returns. The signal at close t sets weights that earn
     the return of t + 1. Rebalanced every ``hold`` rows. ``cost_bps`` is
-    charged per side on traded weight."""
+    charged per side on traded weight. Only signal and realised return rows
+    in [start, end) may contribute; positions start flat in each window.
+    Arrays keep the original panel length, with NaNs outside the window.
+    """
     T, N = signal.shape
+    end = T if end is None else end
+    if ret.shape != signal.shape or not 0 <= start <= end <= T or hold < 1:
+        raise ValueError("invalid portfolio shape, window or holding period")
     gross = np.full(T, np.nan)
     net = np.full(T, np.nan)
     turnover = np.full(T, np.nan)
     w = np.zeros(N)
     long_leg = np.full(T, np.nan)
     short_leg = np.full(T, np.nan)
-    for t in range(start, T - 1):
+    for t in range(start, end - 1):
         if (t - start) % hold == 0:
             wb = None if weights_by is None else weights_by[t]
             new = decile_weights(signal[t], q, wb)
-            if not new.any():
+            if not new.any() and not w.any():
                 continue
+            # If the new cross-section cannot support a portfolio, close
+            # existing positions rather than silently keeping stale weights.
             turnover[t] = np.abs(new - w).sum() / 2
             w = new
+        if not w.any() and not np.isfinite(turnover[t]):
+            continue
         r = np.nan_to_num(ret[t + 1])
         g = float(w @ r)
         traded = turnover[t] * 2 if np.isfinite(turnover[t]) else 0.0
@@ -80,8 +91,10 @@ def decile_returns(signal: np.ndarray, ret: np.ndarray, q: int = 10, start: int 
 
 def breakeven_cost_bps(gross: np.ndarray, turnover: np.ndarray) -> float:
     """Cost per side (bps) at which mean net return is zero."""
-    g = np.nanmean(gross)
-    tr = np.nanmean(np.nan_to_num(turnover)) * 2  # traded weight per row
+    # Turnover at t is charged to the return at t+1. Exclude unobserved rows.
+    valid = np.isfinite(gross[1:])
+    g = np.mean(gross[1:][valid]) if valid.any() else float("nan")
+    tr = np.mean(np.nan_to_num(turnover[:-1][valid])) * 2 if valid.any() else 0.0
     if tr <= 0:
         return float("inf")
     return float(g / tr * 1e4)

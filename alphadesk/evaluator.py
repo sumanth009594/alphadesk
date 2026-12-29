@@ -74,6 +74,7 @@ class Desk:
     def __post_init__(self):
         self.w = Windows.from_panel(self.panel)
         self.tho = Thresholdout(seed=self.seed)
+        self.tho.restore(self.log.entries(kind="validation"))
         self._lib_cache = None
         self._ret = self.panel.returns()
 
@@ -83,7 +84,7 @@ class Desk:
             out = {}
             for name, f in self.library.items():
                 sig = dsl.compile_signal(f, self.panel).evaluate(self.panel)
-                ls = portfolio.long_short(sig, self._ret, hold=1, start=self.w.start)
+                ls = portfolio.long_short(sig, self._ret, hold=1, start=self.w.start, end=self.w.holdout_start)
                 out[name] = {"returns": ls["gross"], "signal": dsl.compile_signal(f, self.panel), "values": sig}
             self._lib_cache = out
         return self._lib_cache
@@ -95,8 +96,7 @@ class Desk:
         s[:a] = np.nan
         s[b:] = np.nan
         # a forward return that reaches past b would peek into the next window
-        if b - h > a:
-            s[b - h : b] = np.nan
+        s[max(a, b - h):b] = np.nan
         return stats.rowwise_rank_ic(s, fwd)
 
     def _slice(self, x, a, b):
@@ -141,6 +141,9 @@ class Desk:
         verdict["canon"] = sig.canon
         S = sig.evaluate(p)
         hold = int(card.get("hold", 1))
+        if not 1 <= hold < max(1, (w.valid_start - w.start) // 4):
+            done(1, "fail", "holding period must be positive and less than one quarter of the development window")
+            return self._finish(verdict, card, campaign, sig)
 
         # 1 idea <-> code: the behavioral contract written on the card -----
         exp = card.get("expect") or []
@@ -201,7 +204,7 @@ class Desk:
 
         # 5 costs ---------------------------------------------------------
         ls = portfolio.long_short(self._slice(S, w.start, w.valid_start), self._ret, hold=hold,
-                                  cost_bps=cfg.cost_bps, start=w.start)
+                                  cost_bps=cfg.cost_bps, start=w.start, end=w.valid_start)
         sr_net = stats.sharpe(ls["net"]) * math.sqrt(cfg.periods_per_year)
         sr_gross = stats.sharpe(ls["gross"]) * math.sqrt(cfg.periods_per_year)
         be = portfolio.breakeven_cost_bps(ls["gross"], ls["turnover"])
@@ -284,10 +287,17 @@ class Desk:
         ic_valid = float(np.nanmean(self._ic(S, hold, w.valid_start, w.cutoff)))
         q = self.tho.query(s3["mean"], ic_valid)
         self.log.write({"kind": "validation", "campaign": campaign, "card": card.get("id"),
-                        "answer": q["value"], "overfit_flag": q["overfit_flag"]})
+                        "answer": q["value"], "overfit_flag": q["overfit_flag"],
+                        "budget_left": q["budget_left"], "exhausted": q.get("exhausted", False)})
         verdict["subperiods"] = subs
         verdict["validation"] = q
-        if len(set(signs)) > 1 or t_wo < 2.0:
+        if q.get("exhausted"):
+            done(8, "fail", "validation budget exhausted; no independent validation result")
+            return self._finish(verdict, card, campaign, sig, S, hold, ls["net"])
+        if q["value"] is None or not np.isfinite(q["value"]):
+            done(8, "fail", "no finite independent validation result")
+            return self._finish(verdict, card, campaign, sig, S, hold, ls["net"])
+        if not np.isfinite(signs).all() or not np.isfinite(t_wo) or len(set(signs)) > 1 or t_wo < 2.0:
             done(8, "fail", f"subperiod signs {['+' if s > 0 else '-' for s in signs]}, t without best {t_wo:.1f}")
             return self._finish(verdict, card, campaign, sig, S, hold, ls["net"])
         if not q["value"] >= cfg.valid_keep * s3["mean"]:
@@ -300,7 +310,7 @@ class Desk:
 
         # 9 deflated Sharpe ------------------------------------------------
         M = self.log.returns_matrix(campaign)
-        n_eff = stats.effective_n(M) if M is not None else 1.0
+        n_eff = stats.effective_n(M[w.start:w.valid_start]) if M is not None else 1.0
         n_raw = M.shape[1] if M is not None else 1
         # benchmark: the expected best Sharpe of N_eff strategies with no edge.
         # Using the spread of the trials' own Sharpes would punish a real
@@ -319,7 +329,7 @@ class Desk:
         if fam is None or fam.shape[1] < 4:
             done(10, "na", f"family has {0 if fam is None else fam.shape[1]} variants, PBO needs 4+")
         else:
-            pb = stats.pbo_cscv(fam[w.start:])
+            pb = stats.pbo_cscv(fam[w.start:w.valid_start])
             verdict["pbo"] = pb
             if not pb["pbo"] < cfg.pbo_max:
                 done(10, "fail", f"PBO {pb['pbo']:.2f} over {fam.shape[1]} variants", pb["pbo"])
@@ -330,7 +340,7 @@ class Desk:
         ic_post = self._ic(S, hold, w.cutoff, w.holdout_start)
         s11 = stats.ic_summary(ic_post, step=hold)
         ls_post = portfolio.long_short(self._slice(S, w.cutoff, w.holdout_start), self._ret, hold=hold,
-                                       cost_bps=cfg.cost_bps, start=w.cutoff)
+                                       cost_bps=cfg.cost_bps, start=w.cutoff, end=w.holdout_start)
         d_post = stats.deflated_sr(ls_post["net"], 1)
         need = stats.min_track_record(d["sr"], 0.0, d["skew"], d["kurt"])
         have = int(np.isfinite(ls_post["net"]).sum())
@@ -388,7 +398,8 @@ class Desk:
         if not recorded and not verdict.get("_recorded"):
             if net is None and S is not None:
                 net = portfolio.long_short(self._slice(S, self.w.start, self.w.valid_start), self._ret,
-                                           hold=hold, cost_bps=self.config.cost_bps, start=self.w.start)["net"]
+                                           hold=hold, cost_bps=self.config.cost_bps, start=self.w.start,
+                                           end=self.w.valid_start)["net"]
             self._record(verdict, card, campaign, sig, net)
         verdict.pop("_recorded", None)
         last = verdict["checks"][-1] if verdict["checks"] else None

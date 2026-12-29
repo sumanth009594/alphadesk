@@ -34,7 +34,7 @@ def build(desk, card: dict, verdict: dict) -> dict:
         y[a:b] = x[a:b]
         return y
 
-    ls = portfolio.long_short(sl(S, w.start, upto), ret, hold=hold, cost_bps=cfg.cost_bps, start=w.start)
+    ls = portfolio.long_short(sl(S, w.start, upto), ret, hold=hold, cost_bps=cfg.cost_bps, start=w.start, end=upto)
     net, gross = ls["net"], ls["gross"]
     eq = np.nancumsum(np.nan_to_num(net[w.start:upto]))
     pk = np.maximum.accumulate(eq)
@@ -62,8 +62,10 @@ def build(desk, card: dict, verdict: dict) -> dict:
             roll[t] = x.mean()
 
     # cost curve on the development window
-    g = ls["gross"][w.start:w.valid_start]
-    traded = np.nan_to_num(ls["turnover"][w.start:w.valid_start]) * 2
+    ls_dev = portfolio.long_short(sl(S, w.start, w.valid_start), ret, hold=hold,
+                                 cost_bps=cfg.cost_bps, start=w.start, end=w.valid_start)
+    g = ls_dev["gross"][w.start + 1:w.valid_start]
+    traded = np.nan_to_num(ls_dev["turnover"][w.start:w.valid_start - 1]) * 2
     costs = list(range(0, 61, 5))
     curve = []
     for c in costs:
@@ -83,12 +85,17 @@ def build(desk, card: dict, verdict: dict) -> dict:
     published = nov.get("published")
 
     # windows: before vs after the model cutoff
-    pre = _stats_line(sl(net, w.start, w.cutoff), ppy)
-    post = _stats_line(sl(net, w.cutoff, upto), ppy)
+    # Match the evaluator's independent pre/post sessions; do not carry
+    # positions or costs across the cutoff for these headline statistics.
+    pre_r = portfolio.long_short(S, ret, hold=hold, cost_bps=cfg.cost_bps,
+                                 start=w.start, end=w.cutoff)["net"]
+    post_r = portfolio.long_short(S, ret, hold=hold, cost_bps=cfg.cost_bps,
+                                  start=w.cutoff, end=upto)["net"]
+    pre = _stats_line(pre_r, ppy)
+    post = _stats_line(post_r, ppy)
     ic_pre = float(np.nanmean(desk._ic(S, hold, w.start, w.cutoff)))
     ic_post = float(np.nanmean(desk._ic(S, hold, w.cutoff, upto)))
-    hit_pre = float(np.nanmean(net[w.start:w.cutoff][np.isfinite(net[w.start:w.cutoff])] > 0))
-    post_r = net[w.cutoff:upto]
+    hit_pre = float(np.mean(pre_r[np.isfinite(pre_r)] > 0)) if np.isfinite(pre_r).any() else float("nan")
     post_r = post_r[np.isfinite(post_r)]
     hit_post = float(np.mean(post_r > 0)) if len(post_r) else float("nan")
 
@@ -109,9 +116,9 @@ def build(desk, card: dict, verdict: dict) -> dict:
     # deflate again at the campaign's final number of tries: a candidate found
     # early was judged against fewer tries than the campaign ended up making
     M = desk.log.returns_matrix(verdict.get("campaign"))
-    n_eff_final = stats.effective_n(M) if M is not None else 1.0
+    n_eff_final = stats.effective_n(M[w.start:w.valid_start]) if M is not None else 1.0
     n_raw_final = M.shape[1] if M is not None else 1
-    d_final = stats.deflated_sr(sl(net, w.start, w.valid_start), max(n_eff_final, 1.0))
+    d_final = stats.deflated_sr(ls_dev["net"], max(n_eff_final, 1.0))
     sr_ann = d_final["sr"] * math.sqrt(ppy)
     final = {"dsr": d_final["dsr"], "n_eff": n_eff_final, "n_raw": n_raw_final,
              "minbtl_years": stats.min_backtest_length_years(max(n_eff_final, 1.0), sr_ann) if sr_ann > 0 else float("inf"),
